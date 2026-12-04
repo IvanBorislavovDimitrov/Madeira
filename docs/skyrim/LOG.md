@@ -52,3 +52,7 @@ Each entry records the hypothesis, the single change made, and the result with t
 - EVA is lost, so the WoW64 (32-bit) guest window is limited. That doesn't affect Skyrim SE
   (x86-64). The Phase 4 fallback to 2011 Skyrim (32-bit) would need a paid team.
 - Deploy command from here on: `ENTITLEMENTS=minimal scripts/skyrim/deploy.sh`
+
+## 2026-12-04 — Phase 1 install
+
+- Installed com.ivandimitrov.madeira-skyrim on the iPhone 16e with devicectl. Signed with the free team; the profile expires 7 days from the build.
