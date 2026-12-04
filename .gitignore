@@ -226,3 +226,22 @@ __pycache__/
 
 # Verified runtime component caches
 .runtime-cache/
+
+# Skyrim project: never commit game files, Microsoft DLLs, credentials or pairing files
+*.esm
+*.esp
+*.esl
+*.bsa
+*.ba2
+*.ess
+SkyrimSE.exe
+SkyrimSELauncher.exe
+skyrim-data/
+*.mobileprovision
+*.p12
+*.cer
+*.mobiledevicepairing
+*.plist.pairing
+*pairing*.plist
+scripts/skyrim/local.env
+logs/skyrim/
