@@ -32,3 +32,23 @@ Each entry records the hypothesis, the single change made, and the result with t
   the signature.
 - If the free team refuses EVA, rerun with `ENTITLEMENTS=minimal`. Skyrim SE is 64-bit, and EVA
   only matters for WoW64.
+
+## 2026-12-04 — Phase 1 build and signing
+
+- `tools/build-ipa.sh` succeeded in 66 min (real 3995 s) on the M3 and produced `dist/Madeira.ipa`
+  (215 MB, unsigned).
+- Signing with the free Personal Team:
+  - Hypothesis: a free team can sign every entitlement Madeira asks for.
+  - Result: **rejected.** Xcode said: "Personal development teams … do not support the Extended
+    Virtual Addressing capability".
+  - Change: `ENTITLEMENTS=minimal` drops EVA from `Madeira.entitlements` for the build only. A trap
+    restores the file.
+  - A first attempt overrode `CODE_SIGN_ENTITLEMENTS` on the command line. That applied the app's
+    entitlements to the JIT helper and memory-host extensions too, which failed: "Entitlement
+    increased-memory-limit not found …".
+- The signed profile grants `increased-memory-limit` and `get-task-allow`. So Memory+ is expected
+  green, and JIT works through the attached debugger. `allow-jit` is not in iOS development
+  profiles; the debugger route doesn't need it.
+- EVA is lost, so the WoW64 (32-bit) guest window is limited. That doesn't affect Skyrim SE
+  (x86-64). The Phase 4 fallback to 2011 Skyrim (32-bit) would need a paid team.
+- Deploy command from here on: `ENTITLEMENTS=minimal scripts/skyrim/deploy.sh`

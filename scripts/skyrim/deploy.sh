@@ -13,6 +13,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export PATH="$(brew --prefix rustup 2>/dev/null)/bin:$HOME/.cargo/bin:$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 # shellcheck disable=SC1091
 source "$ROOT/scripts/skyrim/local.env"
 : "${TEAM_ID:?set TEAM_ID in local.env}" "${BUNDLE_ID:?set BUNDLE_ID in local.env}" "${DEVICE:?set DEVICE in local.env}"
@@ -32,13 +33,16 @@ die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 # Free Personal Teams cannot sign every capability. ENTITLEMENTS=minimal drops
 # extended-virtual-addressing (needed only for the WoW64 32-bit guest window;
 # Skyrim SE is 64-bit) and keeps increased-memory-limit.
+# A command-line CODE_SIGN_ENTITLEMENTS would apply to every target (the JIT
+# helper and memory-host extensions too), so the app's own file is edited for
+# the build and restored afterwards.
 ENT_SRC="$ROOT/app/Madeira/Madeira.entitlements"
 ENT_ARGS=()
 if [[ "${ENTITLEMENTS:-full}" == "minimal" ]]; then
-  cp "$ENT_SRC" "$WORK/Madeira.minimal.entitlements"
+  cp "$ENT_SRC" "$WORK/Madeira.entitlements.orig"
+  trap 'cp "$WORK/Madeira.entitlements.orig" "$ENT_SRC"' EXIT
   /usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.kernel.extended-virtual-addressing' \
-    "$WORK/Madeira.minimal.entitlements" 2>/dev/null || true
-  ENT_ARGS=(CODE_SIGN_ENTITLEMENTS="$WORK/Madeira.minimal.entitlements")
+    "$ENT_SRC" 2>/dev/null || true
 fi
 
 log "xcodebuild ($CONFIGURATION, team $TEAM_ID, $BUNDLE_ID)"
@@ -47,7 +51,7 @@ xcodebuild \
   -scheme Madeira \
   -configuration "$CONFIGURATION" \
   -sdk iphoneos \
-  -destination "id=$DEVICE" \
+  -destination "generic/platform=iOS" \
   -derivedDataPath "$DERIVED" \
   -allowProvisioningUpdates \
   IPHONEOS_DEPLOYMENT_TARGET=18.0 \

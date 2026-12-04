@@ -245,3 +245,4 @@ skyrim-data/
 *pairing*.plist
 scripts/skyrim/local.env
 logs/skyrim/
+app/DerivedData-signed/
