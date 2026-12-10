@@ -67,3 +67,19 @@ Each entry records the hypothesis, the single change made, and the result with t
 - Orchestrator commit 534041f adds the optional `ios.build`, `ios.app` and `ios.renew` fields.
   Madeira's entry is in `~/.config/orchestrator/local-projects.json` (local path, keepAlive every 3
   days plus nightly at 02:00 when the phone is reachable on Wi-Fi).
+
+## 2026-12-10 — Steam Cloud upload fails for Skyrim saves
+
+- Symptom (phone): Steam Cloud page shows "Steam did not accept a save file", with 9 saves not synced
+  and 162 the same on both sides.
+- Upstream willfaust/Madeira has nothing newer than `fbad430` (our base), so there is no upstream fix.
+- Log (`logs/skyrim/20261210-215435`): `app=489830 upload file=1/5 bytes=6822375 parts=0 http=
+  committed=0`. `Cloud.ClientBeginFileUpload` returns no upload parts for a 6.8 MB save. Nothing is
+  sent, so the commit is refused.
+- Cause of the confusing message: the call drops the response header's EResult, so a refusal looks
+  like "0 parts". The cloud holds 166 Skyrim saves, roughly 1.1 GB, so the quota may be full
+  (unconfirmed).
+- Change: begin-file and commit calls now keep the EResult. A refusal logs `begin-upload refused
+  eresult=N quota-files=a/b quota-bytes=c/d` from `Cloud.ClientGetAppQuotaUsage`. The UI then says
+  either that the game's Steam Cloud is full, or gives the EResult.
+- Next: Sync now on the phone, pull logs, and read the EResult and quota line.

@@ -966,8 +966,15 @@ final class SteamOwnedLibrary: ObservableObject {
                 request.writeUInt32(fieldNumber: 7, value: 0xFFFF_FFFF)              // platforms_to_sync: all
                 request.writeUInt32(fieldNumber: 9, value: session.cellID)           // cell_id
                 request.writeUInt64(fieldNumber: 13, value: batchID)                 // upload_batch_id
-                let answer = try SteamCloudUploadBlock.parse(
-                    try await session.callServiceMethod(method: .cloudClientBeginFileUpload, body: request.data, timeout: 30))
+                let begun = try await session.callServiceMethodWithResult(method: .cloudClientBeginFileUpload, body: request.data, timeout: 30)
+                let answer = try SteamCloudUploadBlock.parse(begun.body)
+                // A refused file comes back as an empty body with only the header's
+                // EResult saying why; say so instead of "sending" zero parts.
+                if begun.eresult != 1 {
+                    let quota = await cloudQuota(appID)
+                    SteamLog.event("[steam-cloud] app=\(appID) begin-upload refused file=\(done + 1)/\(wanted.count) bytes=\(file.count) eresult=\(begun.eresult) \(quota?.logLine ?? "quota=unknown")")
+                    throw SteamFileError.invalid(Self.uploadRefusal(begun.eresult, quota: quota, adding: file.count))
+                }
                 guard !answer.encrypt else { throw SteamFileError.invalid("Steam asked for an encrypted upload, which is not supported.") }
                 var sent = true
                 var statuses: [Int] = []
@@ -981,11 +988,12 @@ final class SteamOwnedLibrary: ObservableObject {
                 commit.writeBytes(fieldNumber: 3, value: sha)                        // file_sha
                 commit.writeString(fieldNumber: 4, value: entry.path)                // filename
                 var committed = false
-                var reply = ProtobufDecoder(try await session.callServiceMethod(method: .cloudClientCommitFileUpload, body: commit.data, timeout: 30))
+                let committedReply = try await session.callServiceMethodWithResult(method: .cloudClientCommitFileUpload, body: commit.data, timeout: 30)
+                var reply = ProtobufDecoder(committedReply.body)
                 while let tag = try reply.readTag() {
                     if tag.fieldNumber == 1, tag.wireType == .varint { committed = try reply.readVarint() != 0 } else { try reply.skip(wireType: tag.wireType) }
                 }
-                SteamLog.event("[steam-cloud] app=\(appID) upload file=\(done + 1)/\(wanted.count) bytes=\(file.count) parts=\(answer.blocks.count) http=\(statuses.map(String.init).joined(separator: ",")) committed=\(committed ? 1 : 0)")
+                SteamLog.event("[steam-cloud] app=\(appID) upload file=\(done + 1)/\(wanted.count) bytes=\(file.count) parts=\(answer.blocks.count) http=\(statuses.map(String.init).joined(separator: ",")) committed=\(committed ? 1 : 0) eresult=\(begun.eresult)/\(committedReply.eresult)")
                 guard sent, committed else { throw SteamFileError.invalid("Steam did not accept a save file.") }
                 done += 1
                 state.phase = .uploading(done: done, of: wanted.count); cloud[appID] = state
@@ -999,6 +1007,52 @@ final class SteamOwnedLibrary: ObservableObject {
         }
         state.lastUpload = done; state.phase = .ready; cloud[appID] = state
         return done > 0
+    }
+
+    /// CCloud_ClientGetAppQuotaUsage_Response: existing_files = 1,
+    /// existing_bytes = 2, max_num_files = 3, max_num_bytes = 4.
+    struct CloudQuota: Equatable, Sendable {
+        var files: UInt64 = 0, bytes: UInt64 = 0, maxFiles: UInt64 = 0, maxBytes: UInt64 = 0
+        var logLine: String { "quota-files=\(files)/\(maxFiles) quota-bytes=\(bytes)/\(maxBytes)" }
+        func isFull(adding size: Int) -> Bool {
+            (maxFiles > 0 && files >= maxFiles) || (maxBytes > 0 && bytes + UInt64(size) > maxBytes)
+        }
+    }
+
+    private func cloudQuota(_ appID: Int) async -> CloudQuota? {
+        var request = ProtobufEncoder()
+        request.writeUInt32(fieldNumber: 1, value: UInt32(appID))            // appid
+        guard let answer = try? await session.callServiceMethodWithResult(method: .cloudClientGetAppQuotaUsage, body: request.data, timeout: 30),
+              answer.eresult == 1 else { return nil }
+        var decoder = ProtobufDecoder(answer.body)
+        var quota = CloudQuota()
+        while let tag = try? decoder.readTag() {
+            guard tag.wireType == .varint, let value = try? decoder.readVarint() else {
+                guard (try? decoder.skip(wireType: tag.wireType)) != nil else { break }
+                continue
+            }
+            switch tag.fieldNumber {
+            case 1: quota.files = value
+            case 2: quota.bytes = value
+            case 3: quota.maxFiles = value
+            case 4: quota.maxBytes = value
+            default: break
+            }
+        }
+        return quota
+    }
+
+    /// The message for a file Steam would not start an upload for.
+    static func uploadRefusal(_ eresult: Int32, quota: CloudQuota?, adding size: Int) -> String {
+        if let quota, quota.isFull(adding: size) {
+            let mb = { (b: UInt64) in ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file) }
+            return "This game's Steam Cloud is full (\(quota.files) of \(quota.maxFiles) files, \(mb(quota.bytes)) of \(mb(quota.maxBytes))). Delete old saves in the game, then sync again."
+        }
+        switch eresult {
+        case 25: return "Steam Cloud is full for this game (limit exceeded). Delete old saves in the game, then sync again."
+        case 15: return "Steam refused the upload (access denied)."
+        default: return "Steam refused the upload (EResult \(eresult))."
+        }
     }
 
     // MARK: Before Play
