@@ -1019,6 +1019,9 @@ struct SteamCloudState: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
         case checking, ready, failed(String)
         case downloading(done: Int, of: Int), uploading(done: Int, of: Int)
+        /// Before deletes: saving the cloud's copies here. Then removing them from
+        /// the cloud. `makingRoom`: reading the quota before an upload.
+        case backingUp(done: Int, of: Int), deleting(done: Int, of: Int), makingRoom
     }
     /// What the last comparison leaves to the user.
     var conflicts: [SteamCloudEntry] = []

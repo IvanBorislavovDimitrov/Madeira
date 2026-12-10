@@ -862,8 +862,11 @@ final class SteamOwnedLibrary: ObservableObject {
     /// those saves are still on this device, identical, and must not go back up.
     private func deleteFromCloud(_ appID: Int, _ gone: [SteamCloudEntry], backup keepCopies: Bool = true, forget: Bool = true) async -> Bool {
         guard Self.cloudEnabled, signedIn, !cloudBlocked, var state = cloud[appID], !gone.isEmpty else { return false }
-        state.problem = nil; cloud[appID] = state
-        var done = 0
+        let resume = state.phase
+        state.problem = nil
+        state.phase = keepCopies ? .backingUp(done: 0, of: gone.count) : .deleting(done: 0, of: gone.count)
+        cloud[appID] = state
+        var done = 0, saved = 0
         var batchID: UInt64 = 0
         var forgotten: [String: String] = [:]
         do {
@@ -876,7 +879,10 @@ final class SteamOwnedLibrary: ObservableObject {
                 for part in context.paths.location(cloudPath: entry.path)?.parts ?? [entry.name] { target.appendPathComponent(part) }
                 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try file.write(to: target, options: .atomic)
+                saved += 1
+                state.phase = .backingUp(done: saved, of: gone.count); cloud[appID] = state
             }
+            state.phase = .deleting(done: 0, of: gone.count); cloud[appID] = state
             if keepCopies { SteamLog.event("[steam-cloud] app=\(appID) cloud copies backed up before delete files=\(gone.count)") }
             var begin = ProtobufEncoder()
             begin.writeUInt32(fieldNumber: 1, value: UInt32(appID))          // appid
@@ -900,6 +906,7 @@ final class SteamOwnedLibrary: ObservableObject {
                 guard answer.eresult == 1 else { throw SteamFileError.invalid("Steam refused to delete a save (EResult \(answer.eresult)).") }
                 if forget { forgotten[entry.key] = "" }
                 done += 1
+                state.phase = .deleting(done: done, of: gone.count); cloud[appID] = state
             }
             await completeBatch(appID, batchID, ok: true)
             SteamLog.event("[steam-cloud] app=\(appID) deleted files=\(done)")
@@ -909,7 +916,7 @@ final class SteamOwnedLibrary: ObservableObject {
             state.problem = "Steam Cloud delete stopped: \(SteamSignIn.message(error)) This device's saves were not changed."
         }
         recordBaseline(appID, settled: forgotten)
-        state.phase = .ready; cloud[appID] = state
+        state.phase = resume; cloud[appID] = state   // the caller's own step (ready, or an upload's)
         return done > 0
     }
 
@@ -994,9 +1001,9 @@ final class SteamOwnedLibrary: ObservableObject {
         }
         do {
             guard let context = try await cloudContext(appID) else { throw SteamFileError.invalid("This game's save folders could not be found.") }
-            if let freed = await makeCloudRoom(appID, for: wanted) {
-                state.madeRoom = freed; cloud[appID] = state
-            }
+            state.phase = .makingRoom; cloud[appID] = state
+            if let freed = await makeCloudRoom(appID, for: wanted) { state.madeRoom = freed }
+            state.phase = .uploading(done: 0, of: wanted.count); cloud[appID] = state
             // Steam keeps no copy of a cloud file an upload replaces: keep one here
             // first. If one cannot be fetched (or the cloud changed since the check),
             // nothing is uploaded.
@@ -1191,7 +1198,7 @@ final class SteamOwnedLibrary: ObservableObject {
         if cloudBusy.contains(appID) { return .syncing }
         guard let state = cloud[appID] else { return .stale }
         switch state.phase {
-        case .checking, .downloading, .uploading: return .syncing
+        case .checking, .downloading, .uploading, .backingUp, .deleting, .makingRoom: return .syncing
         // No prefix yet (first start): there is nothing to compare with.
         case .failed(let message): return message == Self.cloudNoFolders ? nil : .unchecked(message)
         case .ready: break

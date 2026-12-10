@@ -98,3 +98,9 @@ Each entry records the hypothesis, the single change made, and the result with t
   margin. No backup is made because the device keeps them, and their baseline SHA stays, so they
   are not uploaded again. Turn it off with `MADEIRA_STEAM_CLOUD_ROTATE=0`. The log shows
   `make-room ... evict=N fits=1`, and the page shows "deleted its N oldest to make room".
+- Verified on the phone (22:10): 4 left-gone saves and the 2 oldest were deleted (eresult=1), then
+  5 new saves uploaded (http 201, committed=1). The cloud now has 165 saves, the same on both sides.
+- UX: the sync showed nothing for about 30 s while backing up and deleting. New steps now show
+  progress: "Checking Steam Cloud space…", "Saving cloud copies… n of N" and "Removing old saves
+  from Steam Cloud: n of N".
+- Git: all work is now on `main` (fast-forward from `phase-1-baseline`; upstream had nothing new).

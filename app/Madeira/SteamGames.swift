@@ -1405,6 +1405,12 @@ struct SteamCloudSection: View {
                 ProgressView(value: Double(done), total: Double(max(total, 1))) { Text("Downloading \(done) of \(total)") }
             case .uploading(let done, let total):
                 ProgressView(value: Double(done), total: Double(max(total, 1))) { Text("Uploading \(done) of \(total)") }
+            case .makingRoom:
+                HStack(spacing: 10) { ProgressView(); Text("Checking Steam Cloud space…").foregroundStyle(.secondary) }
+            case .backingUp(let done, let total):
+                ProgressView(value: Double(done), total: Double(max(total, 1))) { Text("Saving cloud copies before removing them: \(done) of \(total)") }
+            case .deleting(let done, let total):
+                ProgressView(value: Double(done), total: Double(max(total, 1))) { Text("Removing old saves from Steam Cloud: \(done) of \(total)") }
             case .failed(let message):
                 Text(message).font(.callout).foregroundStyle(.orange)
                 Button("Try again") { Task { await steam.syncCloud(appID) } }
