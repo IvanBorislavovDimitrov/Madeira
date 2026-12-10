@@ -850,6 +850,10 @@ enum SteamRemoteCache {
 struct SteamCloudPlan: Equatable, Sendable {
     var download: [SteamCloudEntry] = []
     var upload: [SteamCloudEntry] = []
+    /// Gone from this device by the user's choice ("Keep this device's saves")
+    /// and unchanged in the cloud since: deleted from Steam Cloud, as Steam's
+    /// own client deletes a save the game deleted. Frees the game's quota.
+    var deleteFromCloud: [SteamCloudEntry] = []
     /// Differ, and either both sides changed since the last sync or there is
     /// no record of one.
     var conflicts: [SteamCloudEntry] = []
@@ -889,7 +893,7 @@ struct SteamCloudPlan: Equatable, Sendable {
                 if known == nil {
                     plan.download.append(entry)          // new in the cloud
                 } else if known == deletedMark + cloud {
-                    break                                // left gone, by the user's choice
+                    plan.deleteFromCloud.append(entry)   // left gone, by the user's choice
                 } else if known?.hasPrefix(deletedMark) == true {
                     plan.download.append(entry)          // changed in the cloud since: nothing here to lose
                 } else {

@@ -665,7 +665,10 @@ final class SteamOwnedLibrary: ObservableObject {
         guard !settled.isEmpty, let account = Self.accountKey(SteamSignIn.accountName) else { return }
         var files = baseline(appID)
         var changed = false
-        for (key, sha) in settled where files[key] != sha { files[key] = sha; changed = true }
+        // An empty value forgets the file: a later save of that name is new.
+        for (key, sha) in settled where files[key] != (sha.isEmpty ? nil : sha) {
+            files[key] = sha.isEmpty ? nil : sha; changed = true
+        }
         guard changed else { return }
         cloudBaseline?["\(appID)"] = files
         try? FileManager.default.createDirectory(at: Self.supportFolder, withIntermediateDirectories: true)
@@ -823,6 +826,8 @@ final class SteamOwnedLibrary: ObservableObject {
         guard let plan = await checkCloud(appID), Self.cloudAutomatic else { return }
         var changed = false
         if !plan.download.isEmpty { changed = await download(appID, plan.download) || changed }
+        // Deletes first: they free the quota the uploads need.
+        if !plan.deleteFromCloud.isEmpty, !inSession { changed = await deleteFromCloud(appID, plan.deleteFromCloud) || changed }
         if !plan.upload.isEmpty, !inSession { changed = await upload(appID, plan.upload) || changed }
         if changed { await checkCloud(appID) }
     }
@@ -842,10 +847,77 @@ final class SteamOwnedLibrary: ObservableObject {
             let gone = state.conflicts.filter { $0.kind == .cloudOnly }
             recordBaseline(appID, settled: Dictionary(gone.map { ($0.key, SteamCloudPlan.deletedMark + SteamCloudPlan.hex($0.cloudSHA)) },
                                                       uniquingKeysWith: { a, _ in a }))
+            if !gone.isEmpty { _ = await deleteFromCloud(appID, gone) }
             let present = state.conflicts.filter { $0.kind != .cloudOnly }
             if !present.isEmpty { _ = await upload(appID, present) }
         }
         await checkCloud(appID)
+    }
+
+    /// Deletes saves this device left gone from Steam Cloud, as one batch. Each
+    /// cloud copy is saved first under Steam Cloud Backups (`.../cloud/...`);
+    /// a file that cannot be fetched, or changed in the cloud since the
+    /// comparison, stops the batch before anything is deleted.
+    private func deleteFromCloud(_ appID: Int, _ gone: [SteamCloudEntry]) async -> Bool {
+        guard Self.cloudEnabled, signedIn, !cloudBlocked, var state = cloud[appID], !gone.isEmpty else { return false }
+        state.problem = nil; cloud[appID] = state
+        var done = 0
+        var batchID: UInt64 = 0
+        var forgotten: [String: String] = [:]
+        do {
+            guard let context = try await cloudContext(appID) else { throw SteamFileError.invalid(Self.cloudNoFolders) }
+            let backup = Self.cloudBackup(appID).appendingPathComponent("cloud", isDirectory: true)
+            for entry in gone {
+                guard !cloudBlocked, Self.cloudEnabled else { throw CancellationError() }
+                let file = try await cloudFile(appID, entry)
+                var target = backup.appendingPathComponent(SteamCloudPaths.split(entry.path).root ?? "remote", isDirectory: true)
+                for part in context.paths.location(cloudPath: entry.path)?.parts ?? [entry.name] { target.appendPathComponent(part) }
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try file.write(to: target, options: .atomic)
+            }
+            SteamLog.event("[steam-cloud] app=\(appID) cloud copies backed up before delete files=\(gone.count)")
+            var begin = ProtobufEncoder()
+            begin.writeUInt32(fieldNumber: 1, value: UInt32(appID))          // appid
+            begin.writeString(fieldNumber: 2, value: "Madeira")              // machine_name
+            for entry in gone { begin.writeString(fieldNumber: 4, value: entry.path) }   // files_to_delete
+            begin.writeUInt64(fieldNumber: 5, value: Self.cloudClientID)     // client_id
+            begin.writeUInt64(fieldNumber: 6, value: UInt64(context.info.buildID))   // app_build_id
+            var batch = ProtobufDecoder(try await session.callServiceMethod(method: .cloudBeginAppUploadBatch, body: begin.data, timeout: 30))
+            while let tag = try batch.readTag() {
+                if tag.fieldNumber == 1, tag.wireType == .varint { batchID = try batch.readVarint() } else { try batch.skip(wireType: tag.wireType) }
+            }
+            guard batchID != 0 else { throw SteamFileError.invalid("Steam did not open a change for this game.") }
+            for entry in gone {
+                var request = ProtobufEncoder()
+                request.writeUInt32(fieldNumber: 1, value: UInt32(appID))        // appid
+                request.writeString(fieldNumber: 2, value: entry.path)           // filename
+                request.writeBool(fieldNumber: 3, value: true)                   // is_explicit_delete
+                request.writeUInt64(fieldNumber: 4, value: batchID)              // upload_batch_id
+                let answer = try await session.callServiceMethodWithResult(method: .cloudClientDeleteFile, body: request.data, timeout: 30)
+                SteamLog.event("[steam-cloud] app=\(appID) delete file=\(done + 1)/\(gone.count) eresult=\(answer.eresult)")
+                guard answer.eresult == 1 else { throw SteamFileError.invalid("Steam refused to delete a save (EResult \(answer.eresult)).") }
+                forgotten[entry.key] = ""
+                done += 1
+            }
+            await completeBatch(appID, batchID, ok: true)
+            SteamLog.event("[steam-cloud] app=\(appID) deleted files=\(done)")
+        } catch {
+            await completeBatch(appID, batchID, ok: false)
+            SteamLog.event("[steam-cloud] app=\(appID) delete failed after=\(done) reason=\(Self.reason(error))")
+            state.problem = "Steam Cloud delete stopped: \(SteamSignIn.message(error)) This device's saves were not changed."
+        }
+        recordBaseline(appID, settled: forgotten)
+        state.phase = .ready; cloud[appID] = state
+        return done > 0
+    }
+
+    private func completeBatch(_ appID: Int, _ batchID: UInt64, ok: Bool) async {
+        guard batchID != 0 else { return }
+        var request = ProtobufEncoder()
+        request.writeUInt32(fieldNumber: 1, value: UInt32(appID))        // appid
+        request.writeUInt64(fieldNumber: 2, value: batchID)              // batch_id
+        request.writeUInt32(fieldNumber: 3, value: ok ? 1 : 2)           // batch_eresult: OK / Fail
+        _ = try? await session.callServiceMethod(method: .cloudCompleteAppUploadBatch, body: request.data, timeout: 30)
     }
 
     /// Downloads the given cloud files into the prefix. Each is checked

@@ -83,3 +83,12 @@ Each entry records the hypothesis, the single change made, and the result with t
   eresult=N quota-files=a/b quota-bytes=c/d` from `Cloud.ClientGetAppQuotaUsage`. The UI then says
   either that the game's Steam Cloud is full, or gives the EResult.
 - Next: Sync now on the phone, pull logs, and read the EResult and quota line.
+- Result (phone, after ef6756d8): "Steam Cloud is full (166 of 1000 files, 999 MB of 1 GB)". Confirmed.
+- Second problem: Madeira never deleted cloud files. Choosing "Keep this device's saves" for saves
+  missing on the device only marked them `deleted:<sha>` and left them in the cloud, so deleting
+  saves in the game could not free the quota.
+- Change (user chose this): the sync plan now deletes cloud saves marked `deleted:<sha>` that are
+  unchanged in the cloud. Each cloud copy goes to Steam Cloud Backups first, then
+  BeginAppUploadBatch (files_to_delete) runs, then Cloud.ClientDeleteFile (is_explicit_delete),
+  then CompleteAppUploadBatch. Deletes run before uploads. A deleted file's baseline entry is
+  dropped, so a later save with that name (e.g. autosave1) counts as new.
