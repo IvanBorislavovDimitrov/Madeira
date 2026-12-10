@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
-# Build, sign and install Madeira on the phone in one step.
+# Build, sign and install Madeira on the phone.
 #
 # Needs the native libraries from tools/build-ipa.sh (run it once first) and
 # scripts/skyrim/local.env (see local.env.example).
 #
-#   scripts/skyrim/deploy.sh            build + sign + install
-#   scripts/skyrim/deploy.sh --no-install
+#   scripts/skyrim/deploy.sh                 build + sign + install
+#   scripts/skyrim/deploy.sh --no-install    build + sign only
+#   scripts/skyrim/deploy.sh --renew         re-sign the last build with fresh
+#                                            7-day profiles, then install
+#   scripts/skyrim/deploy.sh --renew --no-install
+#
+# Every successful build is copied to app/DerivedData-signed/deployed/Madeira.app
+# (the "snapshot"). --renew does not rebuild what gets installed: it asks Xcode
+# for new profiles through an ordinary build, then moves those profiles and their
+# entitlements onto the snapshot and re-signs it. So a renewal reinstalls exactly
+# the app the phone already runs, whatever the working tree holds now. This is
+# what Orchestrator's keep-alive runs (its `renew` command).
 #
 # Mirrors tools/build/package-ipa.sh (Debug configuration, runtime components
 # bundled after xcodebuild), but signs with your own team so the
@@ -16,19 +26,30 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PATH="$(brew --prefix rustup 2>/dev/null)/bin:$HOME/.cargo/bin:$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 # shellcheck disable=SC1091
 source "$ROOT/scripts/skyrim/local.env"
-: "${TEAM_ID:?set TEAM_ID in local.env}" "${BUNDLE_ID:?set BUNDLE_ID in local.env}" "${DEVICE:?set DEVICE in local.env}"
+: "${TEAM_ID:?set TEAM_ID in local.env}" "${BUNDLE_ID:?set BUNDLE_ID in local.env}"
 
 INSTALL=1
-[[ "${1:-}" == "--no-install" ]] && INSTALL=0
+RENEW=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-install) INSTALL=0 ;;
+    --renew) RENEW=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+[[ $INSTALL -eq 0 ]] || : "${DEVICE:?set DEVICE in local.env}"
 
 CONFIGURATION="${CONFIGURATION:-Debug}"
 DERIVED="$ROOT/app/DerivedData-signed"
 APP="$DERIVED/Build/Products/$CONFIGURATION-iphoneos/Madeira.app"
-WORK="$ROOT/app/DerivedData-signed/skyrim-sign"
+SNAPSHOT="$DERIVED/deployed/Madeira.app"
+WORK="$DERIVED/skyrim-sign"
 mkdir -p "$WORK"
 
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+
+[[ $RENEW -eq 0 || -d "$SNAPSHOT" ]] || die "--renew needs an earlier build at $SNAPSHOT; run without --renew first"
 
 # Free Personal Teams cannot sign every capability. ENTITLEMENTS=minimal drops
 # extended-virtual-addressing (needed only for the WoW64 32-bit guest window;
@@ -37,7 +58,6 @@ die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 # helper and memory-host extensions too), so the app's own file is edited for
 # the build and restored afterwards.
 ENT_SRC="$ROOT/app/Madeira/Madeira.entitlements"
-ENT_ARGS=()
 if [[ "${ENTITLEMENTS:-full}" == "minimal" ]]; then
   cp "$ENT_SRC" "$WORK/Madeira.entitlements.orig"
   trap 'cp "$WORK/Madeira.entitlements.orig" "$ENT_SRC"' EXIT
@@ -45,7 +65,21 @@ if [[ "${ENTITLEMENTS:-full}" == "minimal" ]]; then
     "$ENT_SRC" 2>/dev/null || true
 fi
 
-log "xcodebuild ($CONFIGURATION, team $TEAM_ID, $BUNDLE_ID)"
+if [[ $RENEW -eq 1 ]]; then
+  # A cached profile keeps its first expiry date, so move this app's cached
+  # profiles aside (app and extensions) and let Xcode make new ones.
+  PROFILES="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+  mkdir -p "$WORK/old-profiles"
+  for f in "$PROFILES"/*.mobileprovision; do
+    [[ -e "$f" ]] || continue
+    if security cms -D -i "$f" 2>/dev/null | grep -qF "<string>iOS Team Provisioning Profile: $BUNDLE_ID"; then
+      mv -f "$f" "$WORK/old-profiles/" && echo "Moved aside cached profile $(basename "$f")"
+    fi
+  done
+fi
+
+BUILD_NUMBER="${CURRENT_PROJECT_VERSION:-$(git -C "$ROOT" rev-list --count HEAD)}"
+log "xcodebuild ($CONFIGURATION, team $TEAM_ID, $BUNDLE_ID, build $BUILD_NUMBER)"
 xcodebuild \
   -project "$ROOT/app/Madeira.xcodeproj" \
   -scheme Madeira \
@@ -58,7 +92,7 @@ xcodebuild \
   DEVELOPMENT_TEAM="$TEAM_ID" \
   MADEIRA_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
   CODE_SIGN_STYLE=Automatic \
-  ${ENT_ARGS[@]+"${ENT_ARGS[@]}"} \
+  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   build > "$WORK/xcodebuild.log" 2>&1 && XB=0 || XB=$?
 grep -E 'error:|\*\* BUILD' "$WORK/xcodebuild.log" | tail -20 || true
 [[ $XB -eq 0 ]] || die "xcodebuild failed ($XB); see $WORK/xcodebuild.log"
@@ -69,33 +103,70 @@ IDENTITY="$(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=\(Apple Development
 [[ -n "$IDENTITY" ]] || die "could not read the signing identity from $APP"
 codesign -d --entitlements - --xml "$APP" > "$WORK/signed.entitlements" 2>/dev/null
 
-log "Bundling runtime components"
-python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
+if [[ $RENEW -eq 1 ]]; then
+  log "Re-signing the snapshot with the new profiles ($IDENTITY)"
+  # Nested code keeps its signatures (same certificate); only each bundle's
+  # profile and its own signature change, extensions before the app.
+  resign_bundle() { # <bundle in snapshot> <same bundle in the fresh build>
+    local snap="$1" fresh="$2" ent
+    [[ -f "$fresh/embedded.mobileprovision" ]] || die "no new profile in $fresh"
+    cp -f "$fresh/embedded.mobileprovision" "$snap/embedded.mobileprovision"
+    ent="$WORK/$(basename "$snap").entitlements"
+    codesign -d --entitlements - --xml "$fresh" > "$ent" 2>/dev/null
+    if [[ -s "$ent" ]]; then
+      codesign --force --sign "$IDENTITY" --timestamp=none --entitlements "$ent" "$snap"
+    else
+      codesign --force --sign "$IDENTITY" --timestamp=none "$snap"
+    fi
+  }
+  for appex in "$SNAPSHOT"/PlugIns/*.appex; do
+    [[ -d "$appex" ]] || continue
+    resign_bundle "$appex" "$APP/PlugIns/$(basename "$appex")"
+  done
+  resign_bundle "$SNAPSHOT" "$APP"
+else
+  log "Bundling runtime components"
+  python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
 
-log "Re-signing after bundling ($IDENTITY)"
-# Sign loose Mach-O files the bundle step added (dylibs), innermost first.
-while IFS= read -r -d '' f; do
-  if file -b "$f" | grep -q 'Mach-O'; then
-    codesign --force --sign "$IDENTITY" --timestamp=none "$f"
-  fi
-done < <(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' \) -not -path '*/_CodeSignature/*' -print0)
-codesign --force --sign "$IDENTITY" --timestamp=none \
-  --entitlements "$WORK/signed.entitlements" "$APP"
-codesign --verify --strict "$APP" || die "signature does not verify"
+  log "Re-signing after bundling ($IDENTITY)"
+  # Sign the loose Mach-O files the bundle step added (gl/, d3d12/ …). Xcode's
+  # own products (extensions, frameworks, debug dylibs) are already signed.
+  while IFS= read -r -d '' f; do
+    if file -b "$f" | grep -q 'Mach-O'; then
+      codesign --force --sign "$IDENTITY" --timestamp=none "$f"
+    fi
+  done < <(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' \) \
+             -not -path '*/_CodeSignature/*' -not -path "$APP/PlugIns/*" -not -path "$APP/Frameworks/*" \
+             -not -name '*.debug.dylib' -not -name '__preview.dylib' -print0)
+  codesign --force --sign "$IDENTITY" --timestamp=none \
+    --entitlements "$WORK/signed.entitlements" "$APP"
+  codesign --verify --strict "$APP" || die "signature does not verify"
+
+  log "Saving the snapshot"
+  rm -rf "$SNAPSHOT.tmp" && mkdir -p "$(dirname "$SNAPSHOT")"
+  ditto "$APP" "$SNAPSHOT.tmp" && rm -rf "$SNAPSHOT" && mv "$SNAPSHOT.tmp" "$SNAPSHOT"
+fi
+
+codesign --verify --strict "$SNAPSHOT" || die "snapshot signature does not verify"
 
 log "Entitlements check"
-for key in com.apple.security.cs.allow-jit get-task-allow \
-           com.apple.developer.kernel.increased-memory-limit \
+codesign -d --entitlements - --xml "$SNAPSHOT" > "$WORK/snapshot.entitlements" 2>/dev/null
+for key in get-task-allow com.apple.developer.kernel.increased-memory-limit \
            com.apple.developer.kernel.extended-virtual-addressing; do
-  if grep -q "$key" "$WORK/signed.entitlements"; then
+  if grep -q "$key" "$WORK/snapshot.entitlements"; then
     echo "  [x] $key"
   else
-    echo "  [ ] $key  (missing: Memory+ will be red if this is increased-memory-limit)"
+    echo "  [ ] $key"
   fi
 done
+grep -q increased-memory-limit "$WORK/snapshot.entitlements" \
+  || echo "  WARNING: no increased-memory-limit: Memory+ will be red and games will be killed early."
+EXPIRY="$(security cms -D -i "$SNAPSHOT/embedded.mobileprovision" | plutil -extract ExpirationDate raw -o - - 2>/dev/null || true)"
+echo "  Profile expires: ${EXPIRY:-unknown}"
 
 if [[ $INSTALL -eq 1 ]]; then
   log "Installing on $DEVICE"
-  xcrun devicectl device install app --device "$DEVICE" "$APP"
+  xcrun devicectl device install app --device "$DEVICE" "$SNAPSHOT"
   echo "Installed. On the phone: open Madeira, check JIT and Memory+ in Settings."
 fi
+echo "App: $SNAPSHOT"
