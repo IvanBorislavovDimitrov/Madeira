@@ -56,3 +56,14 @@ Each entry records the hypothesis, the single change made, and the result with t
 ## 2026-12-04 — Phase 1 install
 
 - Installed com.ivandimitrov.madeira-skyrim on the iPhone 16e with devicectl. Signed with the free team; the profile expires 7 days from the build.
+
+## 2026-12-10 — Deploys and 7-day renewal through Orchestrator
+
+- `deploy.sh` saves every build to `app/DerivedData-signed/deployed/Madeira.app` (the snapshot).
+  `--renew` moves the cached profiles aside, gets new ones from an incremental `xcodebuild`, and
+  re-signs the snapshot's extensions and app with them. It does not rebuild what gets installed.
+- Verified: after `--renew`, the app, JIT helper and memory host profiles all expire on 2026-12-17.
+  `codesign --verify --deep --strict` passes.
+- Orchestrator commit 534041f adds the optional `ios.build`, `ios.app` and `ios.renew` fields.
+  Madeira's entry is in `~/.config/orchestrator/local-projects.json` (local path, keepAlive every 3
+  days plus nightly at 02:00 when the phone is reachable on Wi-Fi).
