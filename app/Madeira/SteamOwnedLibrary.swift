@@ -858,7 +858,9 @@ final class SteamOwnedLibrary: ObservableObject {
     /// cloud copy is saved first under Steam Cloud Backups (`.../cloud/...`);
     /// a file that cannot be fetched, or changed in the cloud since the
     /// comparison, stops the batch before anything is deleted.
-    private func deleteFromCloud(_ appID: Int, _ gone: [SteamCloudEntry]) async -> Bool {
+    /// `backup: false` and `forget: false` are for room-making (`makeCloudRoom`):
+    /// those saves are still on this device, identical, and must not go back up.
+    private func deleteFromCloud(_ appID: Int, _ gone: [SteamCloudEntry], backup keepCopies: Bool = true, forget: Bool = true) async -> Bool {
         guard Self.cloudEnabled, signedIn, !cloudBlocked, var state = cloud[appID], !gone.isEmpty else { return false }
         state.problem = nil; cloud[appID] = state
         var done = 0
@@ -867,7 +869,7 @@ final class SteamOwnedLibrary: ObservableObject {
         do {
             guard let context = try await cloudContext(appID) else { throw SteamFileError.invalid(Self.cloudNoFolders) }
             let backup = Self.cloudBackup(appID).appendingPathComponent("cloud", isDirectory: true)
-            for entry in gone {
+            for entry in gone where keepCopies {
                 guard !cloudBlocked, Self.cloudEnabled else { throw CancellationError() }
                 let file = try await cloudFile(appID, entry)
                 var target = backup.appendingPathComponent(SteamCloudPaths.split(entry.path).root ?? "remote", isDirectory: true)
@@ -875,7 +877,7 @@ final class SteamOwnedLibrary: ObservableObject {
                 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try file.write(to: target, options: .atomic)
             }
-            SteamLog.event("[steam-cloud] app=\(appID) cloud copies backed up before delete files=\(gone.count)")
+            if keepCopies { SteamLog.event("[steam-cloud] app=\(appID) cloud copies backed up before delete files=\(gone.count)") }
             var begin = ProtobufEncoder()
             begin.writeUInt32(fieldNumber: 1, value: UInt32(appID))          // appid
             begin.writeString(fieldNumber: 2, value: "Madeira")              // machine_name
@@ -896,7 +898,7 @@ final class SteamOwnedLibrary: ObservableObject {
                 let answer = try await session.callServiceMethodWithResult(method: .cloudClientDeleteFile, body: request.data, timeout: 30)
                 SteamLog.event("[steam-cloud] app=\(appID) delete file=\(done + 1)/\(gone.count) eresult=\(answer.eresult)")
                 guard answer.eresult == 1 else { throw SteamFileError.invalid("Steam refused to delete a save (EResult \(answer.eresult)).") }
-                forgotten[entry.key] = ""
+                if forget { forgotten[entry.key] = "" }
                 done += 1
             }
             await completeBatch(appID, batchID, ok: true)
@@ -992,6 +994,9 @@ final class SteamOwnedLibrary: ObservableObject {
         }
         do {
             guard let context = try await cloudContext(appID) else { throw SteamFileError.invalid("This game's save folders could not be found.") }
+            if let freed = await makeCloudRoom(appID, for: wanted) {
+                state.madeRoom = freed; cloud[appID] = state
+            }
             // Steam keeps no copy of a cloud file an upload replaces: keep one here
             // first. If one cannot be fetched (or the cloud changed since the check),
             // nothing is uploaded.
@@ -1079,6 +1084,36 @@ final class SteamOwnedLibrary: ObservableObject {
         }
         state.lastUpload = done; state.phase = .ready; cloud[appID] = state
         return done > 0
+    }
+
+    /// When the uploads would not fit the game's quota, deletes the oldest
+    /// cloud saves that are identical on this device (nothing is lost: the
+    /// device keeps them, and their record keeps them from going back up)
+    /// until they do. Returns how many it deleted; nil when none were needed
+    /// or possible (the upload then reports the quota).
+    /// `env.MADEIRA_STEAM_CLOUD_ROTATE = 0` turns it off.
+    private func makeCloudRoom(_ appID: Int, for wanted: [SteamCloudEntry]) async -> Int? {
+        guard ProcessInfo.processInfo.environment["MADEIRA_STEAM_CLOUD_ROTATE"] != "0",
+              let audit = cloud[appID]?.audit, let quota = await cloudQuota(appID) else { return nil }
+        let newFiles = UInt64(wanted.filter { $0.cloudSHA.isEmpty }.count)
+        let growth = wanted.reduce(Int64(0)) { $0 + Int64($1.localSize) - Int64($1.cloudSHA.isEmpty ? 0 : $1.cloudSize) }
+        let margin: Int64 = 1 << 20
+        var bytes = Int64(quota.bytes) + max(0, growth) + margin, files = quota.files + newFiles
+        func fits() -> Bool {
+            (quota.maxBytes == 0 || bytes <= Int64(quota.maxBytes)) && (quota.maxFiles == 0 || files <= quota.maxFiles)
+        }
+        guard !fits() else { return nil }
+        let uploading = Set(wanted.map(\.key))
+        let oldest = audit.entries
+            .filter { $0.kind == .same && !uploading.contains($0.key) }
+            .sorted { $0.cloudTime < $1.cloudTime }
+        var evict: [SteamCloudEntry] = []
+        for entry in oldest where !fits() {
+            evict.append(entry); bytes -= Int64(entry.cloudSize); files -= 1
+        }
+        SteamLog.event("[steam-cloud] app=\(appID) make-room \(quota.logLine) need=\(growth) evict=\(evict.count) fits=\(fits() ? 1 : 0)")
+        guard fits(), !evict.isEmpty else { return nil }
+        return await deleteFromCloud(appID, evict, backup: false, forget: false) ? evict.count : nil
     }
 
     /// CCloud_ClientGetAppQuotaUsage_Response: existing_files = 1,

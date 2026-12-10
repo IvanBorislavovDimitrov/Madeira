@@ -1475,6 +1475,10 @@ struct SteamCloudSection: View {
         if let last = state.lastUpload, last > 0 {
             Text("Uploaded \(Self.saves(last)).").font(.caption).foregroundStyle(.secondary)
         }
+        if let freed = state.madeRoom, freed > 0 {
+            Text("Steam Cloud was full: deleted its \(Self.saves(freed)) oldest to make room. They are still on this device.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         Button("Sync now") { Task { await steam.syncCloud(appID) } }
     }
 }

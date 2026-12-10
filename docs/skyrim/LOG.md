@@ -92,3 +92,9 @@ Each entry records the hypothesis, the single change made, and the result with t
   BeginAppUploadBatch (files_to_delete) runs, then Cloud.ClientDeleteFile (is_explicit_delete),
   then CompleteAppUploadBatch. Deletes run before uploads. A deleted file's baseline entry is
   dropped, so a later save with that name (e.g. autosave1) counts as new.
+- Change (user asked "delete the oldest and override with the newest"): before an upload,
+  `makeCloudRoom` reads the quota. If the uploads won't fit, it deletes the oldest cloud saves that
+  are identical on the device (kind `.same`, sorted by cloud time) until they fit, with a 1 MB
+  margin. No backup is made because the device keeps them, and their baseline SHA stays, so they
+  are not uploaded again. Turn it off with `MADEIRA_STEAM_CLOUD_ROTATE=0`. The log shows
+  `make-room ... evict=N fits=1`, and the page shows "deleted its N oldest to make room".
