@@ -104,3 +104,18 @@ Each entry records the hypothesis, the single change made, and the result with t
   progress: "Checking Steam Cloud space…", "Saving cloud copies… n of N" and "Removing old saves
   from Steam Cloud: n of N".
 - Git: all work is now on `main` (fast-forward from `phase-1-baseline`; upstream had nothing new).
+
+## 2026-12-14 — Renewal blocked by Apple's App ID limit
+
+- Upstream willfaust/Madeira: nothing new (main `fbad430`, release v0.2.0); fork `main` matches.
+- Orchestrator keep-alive failed: "Your maximum App ID limit has been reached. You may create up to
+  10 App IDs every 7 days." Free-team App IDs expire 7 days after they are made, and making one
+  again counts. Madeira's IDs (made Dec 4) expired Dec 11. At 04:53, `MemoryHost` took the last
+  slot; the app and `JITHelper` were refused at 04:53, 04:57 and 05:01.
+- Weekly use: Madeira 3, Cuddleberry 2, Find Product 1, Homesearch 1, Electrician 1. LiveContainer
+  added 6 on Dec 12 (`livecontainer`, `LiveProcess`, `SideStoreSupport`, `LiveContainerShared`,
+  `LiveContainerSwiftUI`, `SwiftASN1`).
+- The phone is unaffected: build 1546, profile valid until 2026-12-17 19:50. The snapshot is intact.
+- Fixes: a failed signing now puts back the profiles it moved aside (deploy.sh and Orchestrator)
+  and names the App ID limit. Orchestrator backs off keep-alive for that team for 6 h instead of
+  every 30 min. The Dec 10 app and JITHelper profiles were put back in Xcode's cache by hand.

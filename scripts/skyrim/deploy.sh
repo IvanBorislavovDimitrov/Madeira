@@ -69,14 +69,25 @@ if [[ $RENEW -eq 1 ]]; then
   # A cached profile keeps its first expiry date, so move this app's cached
   # profiles aside (app and extensions) and let Xcode make new ones.
   PROFILES="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-  mkdir -p "$WORK/old-profiles"
+  # One folder per run, so a failed signing puts back exactly what it moved.
+  ASIDE="$WORK/old-profiles/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$ASIDE"
   for f in "$PROFILES"/*.mobileprovision; do
     [[ -e "$f" ]] || continue
     if security cms -D -i "$f" 2>/dev/null | grep -qF "<string>iOS Team Provisioning Profile: $BUNDLE_ID"; then
-      mv -f "$f" "$WORK/old-profiles/" && echo "Moved aside cached profile $(basename "$f")"
+      mv -f "$f" "$ASIDE/" && echo "Moved aside cached profile $(basename "$f")"
     fi
   done
 fi
+
+# Puts back the profiles moved aside above (never over a newer one of the same name).
+restore_profiles() {
+  [[ -n "${ASIDE:-}" ]] || return 0
+  for f in "$ASIDE"/*.mobileprovision; do
+    [[ -e "$f" && ! -e "$PROFILES/$(basename "$f")" ]] || continue
+    mv "$f" "$PROFILES/" && echo "Put back cached profile $(basename "$f")"
+  done
+}
 
 BUILD_NUMBER="${CURRENT_PROJECT_VERSION:-$(git -C "$ROOT" rev-list --count HEAD)}"
 log "xcodebuild ($CONFIGURATION, team $TEAM_ID, $BUNDLE_ID, build $BUILD_NUMBER)"
@@ -95,7 +106,13 @@ xcodebuild \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   build > "$WORK/xcodebuild.log" 2>&1 && XB=0 || XB=$?
 grep -E 'error:|\*\* BUILD' "$WORK/xcodebuild.log" | tail -20 || true
-[[ $XB -eq 0 ]] || die "xcodebuild failed ($XB); see $WORK/xcodebuild.log"
+if [[ $XB -ne 0 ]]; then
+  restore_profiles
+  if grep -q "maximum App ID limit has been reached" "$WORK/xcodebuild.log"; then
+    die "Apple refused new App IDs: a free account may create 10 per 7 days, and free App IDs expire 7 days after they are made. Nothing was changed; the installed app runs until its profile expires. Try again later."
+  fi
+  die "xcodebuild failed ($XB); see $WORK/xcodebuild.log"
+fi
 [[ -d "$APP" ]] || die "Madeira.app missing at $APP"
 
 # The identity and entitlements Xcode actually signed with (from the profile).
